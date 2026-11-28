@@ -1485,8 +1485,12 @@ def render_banner_and_controls(
 # --- Section 8: Single-Row Commodity Strip ---
 # ---------------------------------------------------------------------------
 
+SURGE_THRESHOLD_PCT = 2.0
+BARGAIN_THRESHOLD_PCT = -2.0
+
+
 def _build_commodity_lookup(data: dict) -> dict[str, dict]:
-    """Index all commodity status & price dicts regardless of key formatting."""
+    """Index all commodity status & price dicts without overwriting higher-priority entries."""
     lookup: dict[str, dict] = {}
     candidate_lists = [
         data.get("active_market_movers", []),
@@ -1502,9 +1506,80 @@ def _build_commodity_lookup(data: dict) -> dict[str, dict]:
             for field in ("commodity", "item_name", "name", "key"):
                 raw_val = entry.get(field)
                 if isinstance(raw_val, str) and raw_val.strip():
-                    lookup[_norm_key(raw_val)] = entry
+                    norm = _norm_key(raw_val)
+                    if norm not in lookup:
+                        lookup[norm] = entry
                     break
     return lookup
+
+
+def _extract_pct_change(mover_entry: dict, basket_entry: dict, raw_status: str) -> float | None:
+    """Extract numeric percentage shift from explicit keys, text strings, or price pairs."""
+    numeric_keys = (
+        "pct_change", "percent_change", "percentage_change",
+        "change_pct", "move_pct", "price_change_pct", "delta_pct", "change",
+    )
+    for source in (mover_entry, basket_entry):
+        for k in numeric_keys:
+            val = source.get(k)
+            if isinstance(val, (int, float)) and val != 0:
+                return float(val)
+            if isinstance(val, str):
+                m = re.search(r"([+-]?\d+(?:\.\d+)?)", val)
+                if m and float(m.group(1)) != 0:
+                    return float(m.group(1))
+
+    for text in (raw_status, basket_entry.get("swap_reason", "")):
+        if isinstance(text, str):
+            m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", text)
+            if m and float(m.group(1)) != 0:
+                return float(m.group(1))
+
+    curr = mover_entry.get("current_price") or mover_entry.get("latest_price") or mover_entry.get("price")
+    prev = mover_entry.get("previous_price") or mover_entry.get("prev_price") or mover_entry.get("baseline_price")
+    if isinstance(curr, (int, float)) and isinstance(prev, (int, float)) and prev > 0:
+        calc = ((float(curr) - float(prev)) / float(prev)) * 100.0
+        if round(calc, 2) != 0:
+            return calc
+
+    return None
+
+
+def _resolve_commodity_market_state(
+    commodity: str,
+    mover_entry: dict,
+    basket_entry: dict,
+) -> tuple[str, str, float, dict[str, Any]]:
+    """Reconcile backend market_status with actual price movement so rising prices flag as Surge."""
+    raw_status = (
+        mover_entry.get("market_status")
+        or basket_entry.get("market_status")
+        or "Stable"
+    )
+    initial_word = raw_status.split()[0] if raw_status else "Stable"
+
+    extracted_pct = _extract_pct_change(mover_entry, basket_entry, raw_status)
+    spark = fetch_commodity_sparkline(commodity, initial_word, extracted_pct)
+
+    pct_val = extracted_pct if extracted_pct is not None else float(spark["pct_30d"])
+    if initial_word == "Bargain" and extracted_pct is None and pct_val > 0:
+        pct_val = -pct_val
+    elif initial_word == "Surge" and extracted_pct is None and pct_val < 0:
+        pct_val = abs(pct_val)
+
+    if pct_val >= SURGE_THRESHOLD_PCT:
+        status_word = "Surge"
+    elif pct_val <= BARGAIN_THRESHOLD_PCT:
+        status_word = "Bargain"
+    else:
+        status_word = initial_word if initial_word in ("Surge", "Bargain") else "Stable"
+
+    if status_word != initial_word:
+        display_status = f"{status_word} ({pct_val:+.1f}%)"
+    else:
+        display_status = raw_status
+
+    return status_word, display_status, pct_val, spark
 
 
 def render_commodity_grid(data: dict, basket: list[dict]) -> None:
@@ -1512,8 +1587,8 @@ def render_commodity_grid(data: dict, basket: list[dict]) -> None:
     st.markdown('<p class="mtt-section-title">Tracked Commodities</p>', unsafe_allow_html=True)
 
     lookup = _build_commodity_lookup(data)
-    basket_status_map = {
-        _norm_key(item.get("commodity", "")): item.get("market_status", "")
+    basket_entry_map = {
+        _norm_key(item.get("commodity", "")): item
         for item in basket
     }
 
@@ -1524,12 +1599,10 @@ def render_commodity_grid(data: dict, basket: list[dict]) -> None:
         with col:
             img_uri = get_base64_image(commodity)
             entry = lookup.get(commodity, {})
-            raw_status = (
-                entry.get("market_status")
-                or basket_status_map.get(commodity)
-                or "Stable"
+            basket_entry = basket_entry_map.get(commodity, {})
+            status_word, _, _, _ = _resolve_commodity_market_state(
+                commodity, entry, basket_entry
             )
-            status_word = raw_status.split()[0] if raw_status else "Stable"
 
             if status_word == "Bargain":
                 badge_class = "mtt-badge-bargain"
@@ -1625,7 +1698,8 @@ def render_basket_cards(basket: list[dict], mode: str) -> None:
         brand = item.get("brand", "")
         prep = item.get("prep_time_mins", 0)
         reason = item.get("swap_reason", "")
-        mstatus = item.get("market_status", "")
+        _, display_status, _, _ = _resolve_commodity_market_state(commodity, {}, item)
+        mstatus = display_status
         line_price = price * qty
 
         img_uri = get_base64_image(commodity)
@@ -1719,8 +1793,6 @@ def render_basket_cards(basket: list[dict], mode: str) -> None:
             )
 
         st.markdown('<div class="mtt-item-spacer"></div>', unsafe_allow_html=True)
-
-
 # ---------------------------------------------------------------------------
 # --- Section 10: Meal cards (Dynamically excludes removed basket items) ---
 # ---------------------------------------------------------------------------
@@ -1877,38 +1949,6 @@ def render_summary_bar(
 # --- Section 12: Split detail view (50/50 PowerPoint-style + Sparkline) ---
 # ---------------------------------------------------------------------------
 
-def _extract_pct_change(mover_entry: dict, basket_entry: dict, raw_status: str) -> float | None:
-    """Extract numeric percentage shift from explicit keys, text strings, or price pairs."""
-    numeric_keys = (
-        "pct_change", "percent_change", "percentage_change",
-        "change_pct", "move_pct", "price_change_pct", "delta_pct", "change",
-    )
-    for source in (mover_entry, basket_entry):
-        for k in numeric_keys:
-            val = source.get(k)
-            if isinstance(val, (int, float)) and val != 0:
-                return float(val)
-            if isinstance(val, str):
-                m = re.search(r"([+-]?\d+(?:\.\d+)?)", val)
-                if m and float(m.group(1)) != 0:
-                    return float(m.group(1))
-
-    for text in (raw_status, basket_entry.get("swap_reason", "")):
-        if isinstance(text, str):
-            m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", text)
-            if m and float(m.group(1)) != 0:
-                return float(m.group(1))
-
-    curr = mover_entry.get("current_price") or mover_entry.get("latest_price") or mover_entry.get("price")
-    prev = mover_entry.get("previous_price") or mover_entry.get("prev_price") or mover_entry.get("baseline_price")
-    if isinstance(curr, (int, float)) and isinstance(prev, (int, float)) and prev > 0:
-        calc = ((float(curr) - float(prev)) / float(prev)) * 100.0
-        if round(calc, 2) != 0:
-            return calc
-
-    return None
-
-
 def render_split_detail_view(
     commodity: str,
     data: dict,
@@ -1929,21 +1969,9 @@ def render_split_detail_view(
             basket_entry = item
             break
 
-    raw_status = (
-        mover_entry.get("market_status")
-        or basket_entry.get("market_status")
-        or "Stable"
+    status_word, display_status, pct_val, spark = _resolve_commodity_market_state(
+        commodity, mover_entry, basket_entry
     )
-    status_word = raw_status.split()[0] if raw_status else "Stable"
-
-    extracted_pct = _extract_pct_change(mover_entry, basket_entry, raw_status)
-    spark = fetch_commodity_sparkline(commodity, status_word, extracted_pct)
-
-    pct_val = extracted_pct if extracted_pct is not None else spark["pct_30d"]
-    if status_word == "Bargain" and pct_val > 0:
-        pct_val = -pct_val
-    elif status_word == "Surge" and pct_val < 0:
-        pct_val = abs(pct_val)
 
     shelf_price = float(basket_entry.get("estimated_price_gbp", 0.0))
     if shelf_price > 0 and (1.0 + pct_val / 100.0) > 0:
@@ -1980,12 +2008,12 @@ def render_split_detail_view(
 
         display_title = basket_entry.get("item_name") or commodity.replace("_", " ").title()
         brand_line = basket_entry.get("brand", "Tracked Global Commodity")
-        swap_note = basket_entry.get("swap_reason", f"Market signal: {raw_status}")
+        swap_note = basket_entry.get("swap_reason", f"Market signal: {display_status}")
 
         st.markdown(
             f'<div class="mtt-card mtt-split-left" style="padding:1.65rem;text-align:center;">'
             f'{hero_html}'
-            f'<span class="mtt-badge" style="margin-bottom:8px;">{raw_status}</span>'
+            f'<span class="mtt-badge" style="margin-bottom:8px;">{display_status}</span>'
             f'<h3 style="margin:6px 0 4px 0;color:{deep};">{display_title}</h3>'
             f'<p style="margin:0 0 10px 0;font-size:0.9rem;color:{COLOUR_TOKENS["warm_slate"]};">{brand_line}</p>'
             f'<p style="margin:0;font-size:0.86rem;color:{COLOUR_TOKENS["warm_slate"]};">{swap_note}</p>'
@@ -2056,7 +2084,6 @@ def render_split_detail_view(
             f'</div>',
             unsafe_allow_html=True,
         )
-
 
 # ---------------------------------------------------------------------------
 # --- Section 13: Entry point ---
